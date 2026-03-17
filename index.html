@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Live Puzzle – MediaPipe Hand Tracking</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{overflow:hidden;background:#0a0a1a;font-family:'Segoe UI',system-ui,-apple-system,sans-serif}
+  #webcam{position:absolute;visibility:hidden;pointer-events:none}
+  #gameCanvas{position:fixed;top:0;left:0;cursor:none}
+  #loading{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;background:#0a0a1a;color:#00d4ff;font-size:1.4rem;z-index:10;gap:16px}
+  #loading.error{color:#ff4757}
+  #loading.error .spinner{border-color:rgba(255,71,87,.2);border-top-color:#ff4757}
+  #loadingMsg{text-align:center;max-width:520px;padding:0 24px;line-height:1.5}
+  #loadingDetail{font-size:0.85rem;opacity:0.65;margin-top:4px;text-align:center;max-width:520px;padding:0 24px}
+  #retryBtn{display:none;margin-top:8px;padding:10px 28px;background:rgba(255,71,87,.15);
+    border:1px solid #ff4757;color:#ff4757;border-radius:8px;font-size:1rem;
+    cursor:pointer;font-family:inherit;transition:background .2s}
+  #retryBtn:hover{background:rgba(255,71,87,.3)}
+  .spinner{width:48px;height:48px;border:4px solid rgba(0,212,255,.2);border-top-color:#00d4ff;
+    border-radius:50%;animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+
+<div id="loading">
+  <div class="spinner"></div>
+  <div id="loadingMsg">Initializing Hand Tracking…</div>
+  <div id="loadingDetail"></div>
+  <button id="retryBtn" onclick="location.reload()">↺ Try Again</button>
+</div>
+
+<video id="webcam" playsinline></video>
+<canvas id="gameCanvas"></canvas>
+
+<!-- ═══════════════════════════════════════════════════════════════════
+     MediaPipe CDN – Hands + Camera Utilities
+     ═══════════════════════════════════════════════════════════════════ -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"
+        crossorigin="anonymous"
+        onerror="showLoadError('Failed to load camera_utils from CDN. Check your internet connection.')"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"
+        crossorigin="anonymous"
+        onerror="showLoadError('Failed to load MediaPipe Hands from CDN. Check your internet connection.')"></script>
+
+<script>
+// Global error helper (accessible to onerror on script tags)
+function showLoadError(msg, detail) {
+  const el   = document.getElementById('loading');
+  const msgEl = document.getElementById('loadingMsg');
+  const det  = document.getElementById('loadingDetail');
+  const btn  = document.getElementById('retryBtn');
+  if (el)   el.classList.add('error');
+  if (msgEl) msgEl.textContent = msg || 'Failed to initialize.';
+  if (det)  det.textContent   = detail || '';
+  if (btn)  btn.style.display = 'inline-block';
+  // Stop spinner animation
+  const spinner = document.querySelector('.spinner');
+  if (spinner) spinner.style.animation = 'none';
+}
+
+(() => {
+  'use strict';
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §1  CONFIGURATION
+  // ═══════════════════════════════════════════════════════════════════
+  const CFG = Object.freeze({
+    PINCH_THRESHOLD : 0.05,   // normalised distance between landmarks 4 & 8
+    LERP_ALPHA      : 0.35,   // cursor smoothing factor (0 = frozen, 1 = raw)
+    MIN_FRAME       : 600,    // minimum selection dimension in canvas-px
+    GRID            : 3,
+    PIECES          : 9,
+    HOLD_MS         : 2000,   // pinch-and-hold duration for reset (ms)
+    FONT            : "'Segoe UI',system-ui,-apple-system,sans-serif",
+  });
+
+  const COL = Object.freeze({
+    BG       : '#0a0a1a',
+    ACCENT   : '#00d4ff',
+    VALID    : '#00ff88',
+    INVALID  : '#ff4757',
+    OVERLAY  : 'rgba(10,10,26,0.55)',
+    TEXT     : '#ffffff',
+    GRID_LN  : 'rgba(0,212,255,0.35)',
+    SHADOW   : 'rgba(0,0,0,0.55)',
+    CORRECT  : 'rgba(0,255,136,0.25)',
+    HOVER    : 'rgba(0,212,255,0.18)',
+  });
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §2  DOM & CANVAS SETUP
+  // ═══════════════════════════════════════════════════════════════════
+  const video     = document.getElementById('webcam');
+  const canvas    = document.getElementById('gameCanvas');
+  const ctx       = canvas.getContext('2d', { alpha: false });
+  const loadingEl = document.getElementById('loading');
+
+  /** Logical viewport size (CSS pixels) and device-pixel ratio. */
+  let W = 0, H = 0, DPR = 1;
+
+  // Declared here so applySize() can reset them on resize before §5 runs
+  let _gridCache = null;
+  let _cropCW    = 0;
+
+  /** Resize canvas to fill the viewport (debounced). */
+  let resizeTimer = 0;
+  function applySize() {
+    DPR = window.devicePixelRatio || 1;
+    W   = window.innerWidth;
+    H   = window.innerHeight;
+    canvas.width        = W * DPR;
+    canvas.height       = H * DPR;
+    canvas.style.width  = W + 'px';
+    canvas.style.height = H + 'px';
+    _gridCache = null;   // invalidate grid layout cache
+    _cropCW    = 0;      // invalidate crop cache
+  }
+  function resize() {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(applySize, 50);
+  }
+  // Initial sizing must be synchronous (no debounce)
+  applySize();
+  window.addEventListener('resize', resize);
+
+  // Offscreen buffer: mirrored video frame (used during capture)
+  const frameBuf  = document.createElement('canvas');
+  const fbCtx     = frameBuf.getContext('2d');
+
+  // ── Cover-crop scaling (eliminates aspect ratio distortion) ──
+  // Computes the source rectangle to sample from the video so that
+  // the feed fills the canvas without stretching — mathematically
+  // equivalent to CSS `object-fit: cover`, using the 9-arg drawImage
+  // to avoid any off-screen overdraw.
+  const _crop = { sx: 0, sy: 0, sw: 0, sh: 0 };
+  let _cropVW = 0, _cropVH = 0, _cropCH = 0;
+
+  function videoCrop() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return null;
+    if (vw === _cropVW && vh === _cropVH &&
+        W === _cropCW && H === _cropCH) {
+      return _crop;
+    }
+    _cropVW = vw; _cropVH = vh;
+    _cropCW = W; _cropCH = H;
+
+    const videoAspect  = vw / vh;
+    const canvasAspect = W / H;
+
+    if (canvasAspect > videoAspect) {
+      // Canvas wider than video → use full video width, crop height
+      _crop.sw = vw;
+      _crop.sh = vw / canvasAspect;
+      _crop.sx = 0;
+      _crop.sy = (vh - _crop.sh) / 2;
+    } else {
+      // Canvas taller → use full video height, crop width
+      _crop.sh = vh;
+      _crop.sw = vh * canvasAspect;
+      _crop.sy = 0;
+      _crop.sx = (vw - _crop.sw) / 2;
+    }
+    return _crop;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §3  STATE MACHINE & GAME DATA
+  // ═══════════════════════════════════════════════════════════════════
+  const STATE = Object.freeze({ FRAMING: 0, PLAYING: 1, WON: 2 });
+
+  const game = {
+    state         : STATE.FRAMING,
+
+    // — Framing —
+    frameStartX   : 0,
+    frameStartY   : 0,
+    frameCurX     : 0,
+    frameCurY     : 0,
+    isFraming     : false,   // actively drawing selection box
+
+    // — Puzzle —
+    slots         : [],      // slots[slotIndex] = pieceId
+    pieceTextures : [],      // OffscreenCanvas[] indexed by pieceId
+    referenceImg  : null,    // full captured region as canvas
+
+    // — Drag —
+    dragPieceId   : -1,
+    dragSlot      : -1,
+    dragX         : 0,
+    dragY         : 0,
+    dragOffX      : 0,
+    dragOffY      : 0,
+
+    // — Metrics —
+    moves         : 0,
+
+    // — Reset button —
+    resetHoldStart: 0,
+    resetProgress : 0,
+
+    // — Toast —
+    toastText     : '',
+    toastEnd      : 0,
+  };
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §4  GESTURE ENGINE
+  // ═══════════════════════════════════════════════════════════════════
+
+  /** Shared gesture state – written by MediaPipe callback, read by render. */
+  const hand = {
+    detected    : false,
+    isPinching  : false,
+    wasPinching : false,
+    rawX : 0, rawY : 0,
+    smoothX : 0, smoothY : 0,
+    /** Set true on the first frame this object is populated. */
+    initialised : false,
+  };
+
+  /** Euclidean distance between two landmarks (2-D, normalised). */
+  function lmDist(lm, i, j) {
+    const dx = lm[i].x - lm[j].x;
+    const dy = lm[i].y - lm[j].y;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  /**
+   * Called by MediaPipe on every hand-result frame.
+   * Updates the shared `hand` state object; the render loop reads it.
+   */
+  function processHand(results) {
+    hand.wasPinching = hand.isPinching;
+
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+      const lm = results.multiHandLandmarks[0];
+      hand.detected = true;
+
+      // Raw cursor = index-finger tip (landmark 8), mirrored horizontally.
+      // Map normalised landmark coords through the cover-crop transform
+      // so the cursor aligns with the visible (cropped) video region.
+      const c = videoCrop();
+      if (c) {
+        const vw = video.videoWidth, vh = video.videoHeight;
+        hand.rawX = (1 - (lm[8].x * vw - c.sx) / c.sw) * W;
+        hand.rawY = ((lm[8].y * vh - c.sy) / c.sh) * H;
+      } else {
+        hand.rawX = (1 - lm[8].x) * W;
+        hand.rawY = lm[8].y * H;
+      }
+
+      // LERP smoothing  (first frame: snap immediately)
+      if (!hand.initialised) {
+        hand.smoothX = hand.rawX;
+        hand.smoothY = hand.rawY;
+        hand.initialised = true;
+      } else {
+        hand.smoothX += CFG.LERP_ALPHA * (hand.rawX - hand.smoothX);
+        hand.smoothY += CFG.LERP_ALPHA * (hand.rawY - hand.smoothY);
+      }
+
+      // Pinch detection (thumb-tip ↔ index-tip)
+      hand.isPinching = lmDist(lm, 4, 8) < CFG.PINCH_THRESHOLD;
+    } else {
+      hand.detected   = false;
+      hand.isPinching = false;
+    }
+
+    // ── Pinch edge events ──
+    const pinchStart = hand.isPinching && !hand.wasPinching;
+    const pinchEnd   = !hand.isPinching && hand.wasPinching;
+
+    if (pinchStart) onPinchStart(hand.smoothX, hand.smoothY);
+    if (pinchEnd)   onPinchEnd(hand.smoothX, hand.smoothY);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §5  PUZZLE ENGINE
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * Cached grid layout – recomputed once per frame (or on resize).
+   * Eliminates ~8 object allocations per frame from repeated gridLayout() calls.
+   */
+  const _grid = { size: 0, cellSize: 0, x: 0, y: 0 };
+
+  function gridLayout() {
+    if (_gridCache) return _gridCache;
+    _grid.size     = Math.min(W * 0.55, H * 0.72);
+    _grid.cellSize = _grid.size / CFG.GRID;
+    _grid.x        = (W - _grid.size) / 2;
+    _grid.y        = (H - _grid.size) / 2;
+    _gridCache = _grid;
+    return _grid;
+  }
+
+  /** Invalidate grid cache – called at the start of each frame. */
+  function invalidateGridCache() { _gridCache = null; }
+
+  /** Return slot index (0-8) at canvas point, or -1 if outside grid. */
+  function slotAtPoint(px, py) {
+    const g = gridLayout();
+    if (px < g.x || px > g.x + g.size || py < g.y || py > g.y + g.size) return -1;
+    const col = Math.floor((px - g.x) / g.cellSize);
+    const row = Math.floor((py - g.y) / g.cellSize);
+    if (col < 0 || col >= CFG.GRID || row < 0 || row >= CFG.GRID) return -1;
+    return row * CFG.GRID + col;
+  }
+
+  /** Capture the selected region, slice into 9 piece textures. */
+  function captureAndSlice(rx, ry, rw, rh) {
+    // Draw mirrored video frame into offscreen buffer using the same
+    // cover-crop transform as the live feed — pixel-perfect match.
+    frameBuf.width  = W;
+    frameBuf.height = H;
+    const c = videoCrop();
+    if (!c) return;
+    fbCtx.save();
+    fbCtx.translate(frameBuf.width, 0);
+    fbCtx.scale(-1, 1);
+    fbCtx.drawImage(video, c.sx, c.sy, c.sw, c.sh, 0, 0, frameBuf.width, frameBuf.height);
+    fbCtx.restore();
+
+    // Save full reference image
+    const ref    = document.createElement('canvas');
+    ref.width    = rw;
+    ref.height   = rh;
+    ref.getContext('2d').drawImage(frameBuf, rx, ry, rw, rh, 0, 0, rw, rh);
+    game.referenceImg = ref;
+
+    // Slice into GRID×GRID pieces
+    const pw = rw / CFG.GRID;
+    const ph = rh / CFG.GRID;
+    game.pieceTextures = [];
+    for (let r = 0; r < CFG.GRID; r++) {
+      for (let c = 0; c < CFG.GRID; c++) {
+        const pc  = document.createElement('canvas');
+        pc.width  = pw;
+        pc.height = ph;
+        pc.getContext('2d').drawImage(
+          frameBuf,
+          rx + c * pw, ry + r * ph, pw, ph,
+          0, 0, pw, ph,
+        );
+        game.pieceTextures.push(pc);
+      }
+    }
+  }
+
+  /** Fisher-Yates shuffle; repeat until NOT solved. */
+  function scrambleSlots() {
+    const arr = Array.from({ length: CFG.PIECES }, (_, i) => i);
+    do {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+    } while (arr.every((v, i) => v === i));   // ensure not already solved
+    game.slots = arr;
+  }
+
+  /** Check if every piece is in its home slot. */
+  function isSolved() {
+    for (let i = 0; i < game.slots.length; i++) {
+      if (game.slots[i] !== i) return false;
+    }
+    return true;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §6  GAME LOGIC  (pinch handlers & state transitions)
+  // ═══════════════════════════════════════════════════════════════════
+
+  /** Pre-allocated reset button rect – updated each frame. */
+  const _btnRect = { x: 0, y: 0, w: 160, h: 48 };
+  function resetBtnRect() {
+    _btnRect.x = W - _btnRect.w - 20;
+    _btnRect.y = 20;
+    return _btnRect;
+  }
+
+  function pointInRect(px, py, r) {
+    return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+  }
+
+  function showToast(msg, ms) {
+    game.toastText = msg;
+    game.toastEnd  = performance.now() + (ms || 2500);
+  }
+
+  // ── Pinch Start ──
+  function onPinchStart(cx, cy) {
+    if (game.state === STATE.FRAMING) {
+      game.isFraming  = true;
+      game.frameStartX = cx;
+      game.frameStartY = cy;
+      game.frameCurX   = cx;
+      game.frameCurY   = cy;
+      return;                // state-exclusive: exit early
+    }
+
+    if (game.state === STATE.PLAYING) {
+      const slot = slotAtPoint(cx, cy);
+      if (slot >= 0) {
+        const g   = gridLayout();
+        const col = slot % CFG.GRID;
+        const row = (slot / CFG.GRID) | 0;
+        game.dragPieceId = game.slots[slot];
+        game.dragSlot    = slot;
+        game.dragOffX    = (g.x + col * g.cellSize) - cx;
+        game.dragOffY    = (g.y + row * g.cellSize) - cy;
+        game.dragX       = cx;
+        game.dragY       = cy;
+      }
+    }
+  }
+
+  // ── Pinch End ──
+  function onPinchEnd(cx, cy) {
+    // —— FRAMING: validate & capture ——
+    if (game.state === STATE.FRAMING && game.isFraming) {
+      game.isFraming = false;
+      const x1 = Math.max(0, Math.min(game.frameStartX, game.frameCurX));
+      const y1 = Math.max(0, Math.min(game.frameStartY, game.frameCurY));
+      const x2 = Math.min(W,  Math.max(game.frameStartX, game.frameCurX));
+      const y2 = Math.min(H, Math.max(game.frameStartY, game.frameCurY));
+      const w  = x2 - x1;
+      const h  = y2 - y1;
+
+      if (w >= CFG.MIN_FRAME && h >= CFG.MIN_FRAME) {
+        captureAndSlice(x1, y1, w, h);
+        scrambleSlots();
+        game.moves = 0;
+        game.state = STATE.PLAYING;
+        showToast('Pinch & drag to swap pieces!', 3000);
+      } else {
+        showToast(`Too small! Need ${CFG.MIN_FRAME}×${CFG.MIN_FRAME} — got ${Math.round(w)}×${Math.round(h)}`, 2500);
+      }
+      return;                 // state-exclusive: exit early (prevents fall-through bug)
+    }
+
+    // —— PLAYING: drop piece ——
+    if (game.state === STATE.PLAYING && game.dragPieceId >= 0) {
+      const g = gridLayout();
+      const dropSlot = slotAtPoint(
+        cx + game.dragOffX + g.cellSize / 2,
+        cy + game.dragOffY + g.cellSize / 2,
+      );
+
+      if (dropSlot >= 0 && dropSlot !== game.dragSlot) {
+        // Swap pieces
+        const tmp = game.slots[dropSlot];
+        game.slots[dropSlot]    = game.dragPieceId;
+        game.slots[game.dragSlot] = tmp;
+        game.moves++;
+
+        if (isSolved()) {
+          game.state = STATE.WON;
+          showToast('', 0);   // clear any toast
+        }
+      }
+      // else: return to original slot (no-op on slots array)
+
+      game.dragPieceId = -1;
+      game.dragSlot    = -1;
+    }
+  }
+
+  /** Called every render frame to handle pinch-and-hold reset. */
+  function updateResetHold(cx, cy, pinching) {
+    if (game.state !== STATE.PLAYING && game.state !== STATE.WON) {
+      game.resetProgress = 0;
+      return;
+    }
+    // Don't trigger reset while actively dragging a piece
+    if (game.dragPieceId >= 0) {
+      game.resetHoldStart = 0;
+      game.resetProgress  = 0;
+      return;
+    }
+    const btn = resetBtnRect();
+    if (pinching && pointInRect(cx, cy, btn)) {
+      if (game.resetHoldStart === 0) game.resetHoldStart = performance.now();
+      const elapsed = performance.now() - game.resetHoldStart;
+      game.resetProgress = Math.min(elapsed / CFG.HOLD_MS, 1);
+      if (game.resetProgress >= 1) {
+        // Reset game
+        game.state          = STATE.FRAMING;
+        game.slots          = [];
+        game.pieceTextures  = [];
+        game.referenceImg   = null;
+        game.dragPieceId    = -1;
+        game.moves          = 0;
+        game.resetHoldStart = 0;
+        game.resetProgress  = 0;
+        showToast('Game reset — frame a new area!', 2500);
+      }
+    } else {
+      game.resetHoldStart = 0;
+      game.resetProgress  = 0;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §7  RENDERING
+  // ═══════════════════════════════════════════════════════════════════
+
+  /** Draw mirrored webcam feed with cover-crop (no aspect ratio distortion). */
+  function drawVideo() {
+    if (video.readyState < 2) return;
+    const c = videoCrop();
+    if (!c) return;
+    // 9-arg drawImage: sample only the visible source rect → zero overdraw
+    ctx.save();
+    ctx.translate(W, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, c.sx, c.sy, c.sw, c.sh, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  /** Semi-transparent overlay. */
+  function drawOverlay() {
+    ctx.fillStyle = COL.OVERLAY;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  /**
+   * Helper: draw text with shadow for readability.
+   * Uses manual shadow-state management instead of costly ctx.save()/ctx.restore().
+   */
+  function drawText(text, x, y, size, color, align, baseline) {
+    ctx.font         = `600 ${size}px ${CFG.FONT}`;
+    ctx.textAlign    = align    || 'center';
+    ctx.textBaseline = baseline || 'middle';
+    ctx.shadowColor  = 'rgba(0,0,0,0.85)';
+    ctx.shadowBlur   = 6;
+    ctx.fillStyle    = color || COL.TEXT;
+    ctx.fillText(text, x, y);
+    // Reset shadow to avoid bleeding into subsequent draw calls
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur  = 0;
+  }
+
+  // ── Framing state rendering ──
+  function drawFraming() {
+    drawVideo();
+
+    // Instructions
+    drawText(
+      'Pinch (thumb + index) and drag to select an area',
+      W / 2, 40, 22, COL.ACCENT,
+    );
+    drawText(
+      `Minimum size: ${CFG.MIN_FRAME} × ${CFG.MIN_FRAME} px`,
+      W / 2, 72, 16, 'rgba(255,255,255,0.6)',
+    );
+
+    if (!game.isFraming) return;
+
+    // Selection rectangle
+    const sx = game.frameStartX;
+    const sy = game.frameStartY;
+    const ex = game.frameCurX;
+    const ey = game.frameCurY;
+    const rx = Math.min(sx, ex);
+    const ry = Math.min(sy, ey);
+    const rw = Math.abs(ex - sx);
+    const rh = Math.abs(ey - sy);
+    const valid = rw >= CFG.MIN_FRAME && rh >= CFG.MIN_FRAME;
+
+    // Dim area outside selection
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(0, 0, W, ry);
+    ctx.fillRect(0, ry, rx, rh);
+    ctx.fillRect(rx + rw, ry, W - rx - rw, rh);
+    ctx.fillRect(0, ry + rh, W, H - ry - rh);
+
+    // Border
+    const borderCol = valid ? COL.VALID : COL.INVALID;
+    ctx.strokeStyle = borderCol;
+    ctx.lineWidth   = 3;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(rx, ry, rw, rh);
+    ctx.setLineDash([]);
+
+    // Corner brackets (batched into single path per corner-set)
+    const bl = 24;
+    ctx.lineWidth   = 4;
+    ctx.strokeStyle = borderCol;
+    ctx.beginPath();
+    // Top-left
+    ctx.moveTo(rx, ry + bl); ctx.lineTo(rx, ry); ctx.lineTo(rx + bl, ry);
+    // Top-right
+    ctx.moveTo(rx + rw - bl, ry); ctx.lineTo(rx + rw, ry); ctx.lineTo(rx + rw, ry + bl);
+    // Bottom-right
+    ctx.moveTo(rx + rw, ry + rh - bl); ctx.lineTo(rx + rw, ry + rh); ctx.lineTo(rx + rw - bl, ry + rh);
+    // Bottom-left
+    ctx.moveTo(rx + bl, ry + rh); ctx.lineTo(rx, ry + rh); ctx.lineTo(rx, ry + rh - bl);
+    ctx.stroke();
+
+    // Dimensions label
+    const label = `${Math.round(rw)} × ${Math.round(rh)}`;
+    drawText(label, rx + rw / 2, ry - 18, 18, borderCol);
+  }
+
+  // ── Playing state rendering ──
+  function drawPlaying() {
+    drawVideo();
+    drawOverlay();
+
+    const g = gridLayout();
+    const gx = g.x, gy = g.y, cellSize = g.cellSize, size = g.size;
+
+    // Grid background
+    ctx.fillStyle = 'rgba(15,15,35,0.7)';
+    ctx.fillRect(gx - 4, gy - 4, size + 8, size + 8);
+
+    // Draw pieces in slots
+    for (let slot = 0; slot < CFG.PIECES; slot++) {
+      const pid = game.slots[slot];
+      if (pid === game.dragPieceId && game.dragPieceId >= 0) continue; // skip dragged
+
+      const col = slot % CFG.GRID;
+      const row = (slot / CFG.GRID) | 0;
+      const px  = gx + col * cellSize;
+      const py  = gy + row * cellSize;
+
+      // Highlight correctly placed pieces
+      if (pid === slot) {
+        ctx.fillStyle = COL.CORRECT;
+        ctx.fillRect(px | 0, py | 0, cellSize | 0, cellSize | 0);
+      }
+
+      ctx.drawImage(game.pieceTextures[pid], px | 0, py | 0, cellSize | 0, cellSize | 0);
+    }
+
+    // Hover highlight for drop target
+    if (game.dragPieceId >= 0) {
+      const hoverSlot = slotAtPoint(
+        hand.smoothX + game.dragOffX + cellSize / 2,
+        hand.smoothY + game.dragOffY + cellSize / 2,
+      );
+      if (hoverSlot >= 0 && hoverSlot !== game.dragSlot) {
+        const hc = hoverSlot % CFG.GRID;
+        const hr = (hoverSlot / CFG.GRID) | 0;
+        ctx.fillStyle = COL.HOVER;
+        ctx.fillRect((gx + hc * cellSize) | 0, (gy + hr * cellSize) | 0, cellSize | 0, cellSize | 0);
+      }
+    }
+
+    // Grid lines (batched into single path)
+    ctx.strokeStyle = COL.GRID_LN;
+    ctx.lineWidth   = 2;
+    ctx.beginPath();
+    for (let i = 0; i <= CFG.GRID; i++) {
+      ctx.moveTo(gx + i * cellSize, gy);
+      ctx.lineTo(gx + i * cellSize, gy + size);
+      ctx.moveTo(gx, gy + i * cellSize);
+      ctx.lineTo(gx + size, gy + i * cellSize);
+    }
+    ctx.stroke();
+
+    // Outer border glow
+    ctx.strokeStyle = COL.ACCENT;
+    ctx.lineWidth   = 3;
+    ctx.strokeRect(gx - 2, gy - 2, size + 4, size + 4);
+
+    // Dragged piece (rendered on top with shadow)
+    if (game.dragPieceId >= 0) {
+      const tex  = game.pieceTextures[game.dragPieceId];
+      const dw   = cellSize * 1.06;
+      const dx   = hand.smoothX + game.dragOffX - (dw - cellSize) / 2;
+      const dy   = hand.smoothY + game.dragOffY - (dw - cellSize) / 2;
+      ctx.shadowColor   = COL.SHADOW;
+      ctx.shadowBlur    = 22;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 6;
+      ctx.drawImage(tex, dx | 0, dy | 0, dw | 0, dw | 0);
+      ctx.shadowColor   = 'transparent';
+      ctx.shadowBlur    = 0;
+      ctx.shadowOffsetY = 0;
+
+      // Piece border
+      ctx.strokeStyle = COL.ACCENT;
+      ctx.lineWidth   = 2;
+      ctx.strokeRect(dx | 0, dy | 0, dw | 0, dw | 0);
+    }
+
+    // Reference thumbnail (bottom-right)
+    if (game.referenceImg) {
+      const refSize = Math.min(W, H) * 0.14;
+      const aspect  = game.referenceImg.width / game.referenceImg.height;
+      const rW = aspect >= 1 ? refSize : refSize * aspect;
+      const rH = aspect >= 1 ? refSize / aspect : refSize;
+      const rX = W - rW - 20;
+      const rY = H - rH - 20;
+      ctx.globalAlpha = 0.75;
+      ctx.drawImage(game.referenceImg, rX | 0, rY | 0, rW | 0, rH | 0);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+      ctx.lineWidth   = 1;
+      ctx.strokeRect(rX | 0, rY | 0, rW | 0, rH | 0);
+      drawText('Reference', rX + rW / 2, rY - 12, 12, 'rgba(255,255,255,0.5)');
+    }
+
+    // Move counter
+    drawText(`Moves: ${game.moves}`, 80, H - 30, 18, 'rgba(255,255,255,0.7)', 'left');
+  }
+
+  // ── Won state rendering ──
+  function drawWon() {
+    drawVideo();
+    drawOverlay();
+
+    const g = gridLayout();
+    const gx = g.x, gy = g.y, size = g.size;
+
+    // Draw the complete puzzle
+    ctx.drawImage(game.referenceImg, gx | 0, gy | 0, size | 0, size | 0);
+
+    // Outer glow
+    ctx.shadowColor = COL.VALID;
+    ctx.shadowBlur  = 30;
+    ctx.strokeStyle = COL.VALID;
+    ctx.lineWidth   = 4;
+    ctx.strokeRect(gx - 2, gy - 2, size + 4, size + 4);
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur  = 0;
+
+    // Victory text
+    const pulse = 0.95 + 0.05 * Math.sin(performance.now() / 300);
+    ctx.save();
+    ctx.translate(W / 2, gy - 50);
+    ctx.scale(pulse, pulse);
+    drawText('🎉  PUZZLE COMPLETE!  🎉', 0, 0, 36, COL.VALID);
+    ctx.restore();
+
+    drawText(
+      `Solved in ${game.moves} moves`,
+      W / 2, gy + size + 40, 20, 'rgba(255,255,255,0.7)',
+    );
+  }
+
+  // ── Reset button (PLAYING / WON) ──
+  function drawResetButton() {
+    if (game.state !== STATE.PLAYING && game.state !== STATE.WON) return;
+
+    const btn = resetBtnRect();
+    const hovered = hand.detected && hand.isPinching
+      && game.dragPieceId < 0
+      && pointInRect(hand.smoothX, hand.smoothY, btn);
+
+    // Button background
+    ctx.fillStyle = hovered ? 'rgba(255,71,87,0.35)' : 'rgba(255,255,255,0.08)';
+    roundRect(ctx, btn.x, btn.y, btn.w, btn.h, 10);
+    ctx.fill();
+
+    // Progress ring
+    if (game.resetProgress > 0) {
+      const rcx = btn.x + 22;
+      const rcy = btn.y + btn.h / 2;
+      const r   = 12;
+      ctx.beginPath();
+      ctx.arc(rcx, rcy, r, -Math.PI / 2, -Math.PI / 2 + game.resetProgress * Math.PI * 2);
+      ctx.strokeStyle = COL.INVALID;
+      ctx.lineWidth   = 3;
+      ctx.stroke();
+    }
+
+    // Button border
+    ctx.strokeStyle = hovered ? COL.INVALID : 'rgba(255,255,255,0.2)';
+    ctx.lineWidth   = 1.5;
+    roundRect(ctx, btn.x, btn.y, btn.w, btn.h, 10);
+    ctx.stroke();
+
+    // Label
+    drawText(
+      '↺ Reset (Hold 2s)',
+      btn.x + btn.w / 2, btn.y + btn.h / 2,
+      13, hovered ? COL.INVALID : 'rgba(255,255,255,0.55)',
+    );
+  }
+
+  /** Canvas rounded-rect helper (path only). */
+  function roundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.lineTo(x + w - r, y);
+    c.quadraticCurveTo(x + w, y, x + w, y + r);
+    c.lineTo(x + w, y + h - r);
+    c.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    c.lineTo(x + r, y + h);
+    c.quadraticCurveTo(x, y + h, x, y + h - r);
+    c.lineTo(x, y + r);
+    c.quadraticCurveTo(x, y, x + r, y);
+    c.closePath();
+  }
+
+  // ── Hand cursor ──
+  function drawCursor() {
+    if (!hand.detected) return;
+    const cx = hand.smoothX;
+    const cy = hand.smoothY;
+
+    if (hand.isPinching) {
+      // Filled dot (pinching)
+      ctx.globalAlpha = 0.7;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+      ctx.fillStyle = COL.ACCENT;
+      ctx.fill();
+      ctx.globalAlpha = 0.9;
+      ctx.lineWidth   = 2;
+      ctx.strokeStyle = COL.TEXT;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    } else {
+      // Ring (open hand)
+      ctx.globalAlpha = 0.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 16, 0, Math.PI * 2);
+      ctx.lineWidth   = 2.5;
+      ctx.strokeStyle = COL.TEXT;
+      ctx.stroke();
+      // Centre dot
+      ctx.globalAlpha = 0.7;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+      ctx.fillStyle = COL.TEXT;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // ── Toast ──
+  function drawToast() {
+    const now = performance.now();
+    if (!game.toastText || now > game.toastEnd) return;
+
+    const remaining = game.toastEnd - now;
+    const alpha = Math.min(1, remaining / 400);   // fade out in last 400 ms
+
+    ctx.globalAlpha = alpha;
+    ctx.font = `600 16px ${CFG.FONT}`;
+
+    const padX = 28;
+    const tw   = ctx.measureText(game.toastText).width;
+    const bw   = tw + padX * 2;
+    const bh   = 42;
+    const bx   = (W - bw) / 2;
+    const by   = H - 90;
+
+    ctx.fillStyle = 'rgba(20,20,40,0.88)';
+    roundRect(ctx, bx, by, bw, bh, 8);
+    ctx.fill();
+    ctx.strokeStyle = COL.ACCENT;
+    ctx.lineWidth   = 1;
+    roundRect(ctx, bx, by, bw, bh, 8);
+    ctx.stroke();
+
+    ctx.fillStyle    = COL.TEXT;
+    ctx.textAlign    = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(game.toastText, W / 2, by + bh / 2);
+
+    ctx.globalAlpha = 1;
+  }
+
+  // ── "No hand detected" indicator ──
+  function drawHandStatus() {
+    if (hand.detected) return;
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() / 500);
+    drawText(
+      '✋ Show your hand to the camera',
+      W / 2, H / 2 + 120,
+      20, `rgba(255,255,255,${(0.3 + 0.3 * pulse).toFixed(2)})`,
+    );
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §8  MAIN RENDER LOOP   (single rAF – the heartbeat)
+  // ═══════════════════════════════════════════════════════════════════
+
+  function frame() {
+    // — Invalidate per-frame caches —
+    invalidateGridCache();
+
+    // — Update continuous cursor tracking —
+    if (hand.isPinching) {
+      if (game.state === STATE.FRAMING && game.isFraming) {
+        game.frameCurX = hand.smoothX;
+        game.frameCurY = hand.smoothY;
+      }
+      if (game.state === STATE.PLAYING && game.dragPieceId >= 0) {
+        game.dragX = hand.smoothX;
+        game.dragY = hand.smoothY;
+      }
+    }
+
+    // — Update reset hold —
+    updateResetHold(hand.smoothX, hand.smoothY, hand.isPinching);
+
+    // — Clear —
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = COL.BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // — State-specific rendering —
+    switch (game.state) {
+      case STATE.FRAMING: drawFraming();  break;
+      case STATE.PLAYING: drawPlaying();  break;
+      case STATE.WON:     drawWon();      break;
+    }
+
+    // — Chrome (always on top) —
+    drawResetButton();
+    drawCursor();
+    drawToast();
+    drawHandStatus();
+
+    requestAnimationFrame(frame);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // §9  MEDIAPIPE INIT & BOOT
+  // ═══════════════════════════════════════════════════════════════════
+
+  let firstResults = false;
+
+  // Loading timeout – show an actionable error if no results after 12 s
+  const _loadTimeout = setTimeout(() => {
+    if (!firstResults) {
+      showLoadError(
+        'Hand tracking took too long to start.',
+        'Possible causes: camera permission denied, WASM blocked by browser, or network too slow. ' +
+        'Check the browser console (F12) for details.',
+      );
+    }
+  }, 12000);
+
+  function setLoadStatus(msg) {
+    const el = document.getElementById('loadingMsg');
+    if (el) el.textContent = msg;
+  }
+
+  async function boot() {
+    if (typeof Hands === 'undefined' || typeof Camera === 'undefined') {  // eslint-disable-line no-undef
+      showLoadError('MediaPipe scripts did not load.', 'Check your internet connection and reload.');
+      return;
+    }
+
+    // Step 1: request camera permission explicitly so we get a clear error
+    setLoadStatus('Requesting camera permission…');
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      stream.getTracks().forEach((t) => t.stop()); // release; Camera util will re-acquire
+    } catch (err) {
+      const name = err.name || '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        showLoadError(
+          'Camera permission denied.',
+          'Click the camera icon in the address bar and allow access, then reload.',
+        );
+      } else if (name === 'NotFoundError') {
+        showLoadError('No camera found.', 'Connect a webcam and reload the page.');
+      } else {
+        showLoadError('Camera error: ' + name, err.message || String(err));
+      }
+      return;
+    }
+
+    // Step 2: initialise MediaPipe Hands
+    setLoadStatus('Loading hand tracking model… (first load may take ~10 s)');
+    let hands, cam;
+    try {
+      hands = new Hands({                                             // eslint-disable-line no-undef
+        locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`,
+      });
+
+      hands.setOptions({
+        maxNumHands            : 1,
+        modelComplexity        : 1,
+        minDetectionConfidence : 0.7,
+        minTrackingConfidence  : 0.6,
+      });
+
+      hands.onResults((results) => {
+        if (!firstResults) {
+          firstResults = true;
+          clearTimeout(_loadTimeout);
+          loadingEl.style.display = 'none';
+        }
+        processHand(results);
+      });
+
+      // Step 3: start camera
+      setLoadStatus('Starting camera…');
+      cam = new Camera(video, {                                       // eslint-disable-line no-undef
+        onFrame : async () => { await hands.send({ image: video }); },
+        width   : 1280,
+        height  : 960,
+      });
+      await cam.start();
+      setLoadStatus('Waiting for first detection…');
+    } catch (err) {
+      showLoadError('Initialization error.', err.message || String(err));
+      return;
+    }
+
+    // Kick off the render loop
+    requestAnimationFrame(frame);
+  }
+
+  // Wait for DOM + CDN scripts
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>
